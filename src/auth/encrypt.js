@@ -7,8 +7,6 @@ module.exports = async (plaintext, key) => {
   // encode the text you want to encrypt
   const encodedPlaintext = new TextEncoder().encode(plaintext);
 
-  console.log("key is", Buffer.from(key, "base64"));
-
   // prepare the secret key for encryption
   const secretKey = await subtle.importKey(
     "raw",

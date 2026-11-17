@@ -16,7 +16,6 @@ exports.getMongoClient = async () => {
     return globalClient;
   }
   const url = process.env.MONGO_URL || "";
-  console.log("url is", url);
   const client = new MongoClient(url);
   let connectionAttempts = 0;
   async function ensureConnect() {
@@ -25,10 +24,8 @@ exports.getMongoClient = async () => {
       if (!globalClient) {
         globalClient = client;
       }
-    } catch (err) {
+    } catch {
       console.error("Unable to connect to mongo, will try again in 100 ms", {
-        err: err.message,
-        url: url.split("@")[1],
         connectionAttempts,
       });
       connectionAttempts += 1;
@@ -38,7 +35,7 @@ exports.getMongoClient = async () => {
         }, 100);
       } else {
         console.log("cannot connect to mongo, giving up.");
-        throw err;
+        throw new Error("MongoDB connection failed after three attempts");
       }
     }
   }
