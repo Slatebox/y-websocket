@@ -1,8 +1,10 @@
-name: Build and deploy slatebox-prod-collab to hetzner k3
+# Retired: the relay no longer runs on the Hetzner k3 cluster. It is built with
+# roscoe-k8s scripts/slatebox-build-images.sh --push collab and rolled out with kubectl on
+# the roscoe cluster (see roscoe-k8s docs/runbook-slatebox.md). Manual trigger only, so a
+# push to master never deploys anywhere.
+name: Build and deploy slatebox-prod-collab to hetzner k3 (retired)
 on:
-  push:
-    branches:
-      - master
+  workflow_dispatch:
 jobs:
   build-and-deploy-to-prod:
     runs-on: ubuntu-latest
