@@ -14,8 +14,9 @@
     "start": "node ./bin/server.js",
     "dist": "rm -rf dist && rollup -c && tsc",
     "lint": "standard && tsc",
-    "test": "npm run lint",
-    "preversion": "npm run lint && npm run dist && test -e dist/src/y-websocket.d.ts && test -e dist/y-websocket.cjs"
+    "test": "node --test --test-concurrency=1 test/",
+    "preversion": "npm run lint && npm run dist && test -e dist/src/y-websocket.d.ts && test -e dist/y-websocket.cjs",
+    "test:lint": "npm run lint"
   },
   "bin": {
     "y-websocket-server": "./bin/server.js",

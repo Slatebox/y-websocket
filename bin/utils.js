@@ -1,6 +1,7 @@
 const Y = require("yjs");
 const syncProtocol = require("y-protocols/dist/sync.cjs");
 const awarenessProtocol = require("y-protocols/dist/awareness.cjs");
+const authProtocol = require("y-protocols/dist/auth.cjs");
 
 const encoding = require("lib0/dist/encoding.cjs");
 const decoding = require("lib0/dist/decoding.cjs");
@@ -71,7 +72,52 @@ exports.docs = docs;
 
 const messageSync = 0;
 const messageAwareness = 1;
-// const messageAuth = 2
+const messageAuth = 2;
+
+/**
+ * Largest awareness message (bytes) accepted from a read-only socket.
+ * Presence (name, colour, cursor) fits easily; anything larger is dropped.
+ */
+const READER_AWARENESS_MAX_BYTES =
+  parseInt(process.env.RELAY_READER_AWARENESS_MAX_BYTES) || 4096;
+exports.READER_AWARENESS_MAX_BYTES = READER_AWARENESS_MAX_BYTES;
+
+/**
+ * Per-connection auth context set by setupWSConnection.
+ * @type {WeakMap<any, {role: "read"|"write", denied: boolean, droppedUpdates: number, droppedAwareness: number}>}
+ */
+const connContext = new WeakMap();
+exports.connContext = connContext;
+
+/**
+ * True when a Yjs update (v1 encoding) carries structs or deletions.
+ * @param {Uint8Array} update
+ */
+const updateHasChanges = (update) => {
+  try {
+    const { structs, ds } = Y.decodeUpdate(update);
+    return structs.length > 0 || ds.clients.size > 0;
+  } catch (e) {
+    return true;
+  }
+};
+
+/**
+ * Tell a read-only socket, once, that its write was refused (y-protocols
+ * auth messagePermissionDenied). The socket stays open: closing would make
+ * a viewer that reconnects with local state loop.
+ * @param {WSSharedDoc} doc
+ * @param {any} conn
+ * @param {{denied: boolean}} ctx
+ */
+const denyWriteOnce = (doc, conn, ctx) => {
+  if (ctx.denied) return;
+  ctx.denied = true;
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, messageAuth);
+  authProtocol.writePermissionDenied(encoder, "read-only");
+  send(doc, conn, encoding.toUint8Array(encoder));
+};
 
 /**
  * @param {Uint8Array} update
@@ -177,10 +223,30 @@ const messageListener = (conn, doc, message) => {
     const encoder = encoding.createEncoder();
     const decoder = decoding.createDecoder(message);
     const messageType = decoding.readVarUint(decoder);
+    const ctx = connContext.get(conn);
+    const readOnly = !ctx || ctx.role !== "write";
     switch (messageType) {
       case messageSync:
         encoding.writeVarUint(encoder, messageSync);
-        syncProtocol.readSyncMessage(decoder, encoder, doc, conn);
+        if (readOnly) {
+          // Readers may ask for state (sync step 1) but nothing they send is
+          // ever applied to the document or broadcast.
+          const syncType = decoding.readVarUint(decoder);
+          if (syncType === syncProtocol.messageYjsSyncStep1) {
+            syncProtocol.readSyncStep1(decoder, encoder, doc);
+          } else if (
+            syncType === syncProtocol.messageYjsSyncStep2 ||
+            syncType === syncProtocol.messageYjsUpdate
+          ) {
+            const update = decoding.readVarUint8Array(decoder);
+            if (updateHasChanges(update)) {
+              if (ctx) ctx.droppedUpdates += 1;
+              denyWriteOnce(doc, conn, ctx || { denied: false });
+            }
+          }
+        } else {
+          syncProtocol.readSyncMessage(decoder, encoder, doc, conn);
+        }
 
         // If the `encoder` only contains the type of reply message and no
         // message, there is no need to send the message. When `encoder` only
@@ -190,11 +256,13 @@ const messageListener = (conn, doc, message) => {
         }
         break;
       case messageAwareness: {
-        awarenessProtocol.applyAwarenessUpdate(
-          doc.awareness,
-          decoding.readVarUint8Array(decoder),
-          conn
-        );
+        const update = decoding.readVarUint8Array(decoder);
+        if (readOnly && update.length > READER_AWARENESS_MAX_BYTES) {
+          // Presence only for readers: oversized awareness is dropped.
+          if (ctx) ctx.droppedAwareness += 1;
+          break;
+        }
+        awarenessProtocol.applyAwarenessUpdate(doc.awareness, update, conn);
         break;
       }
     }
@@ -274,24 +342,25 @@ const pingTimeout = 30000;
 /**
  * @param {any} conn
  * @param {any} req
- * @param {any} opts
+ * @param {{docName?: string, gc?: boolean, role?: "read"|"write"}} opts
+ *   role defaults to "read": a connection must be explicitly granted write.
  */
 exports.setupWSConnection = (
   conn,
   req,
-  { docName = req.url.slice(1).split("?")[0], gc = true } = {}
+  { docName = req.url.slice(1).split("?")[0], gc = true, role = "read" } = {}
 ) => {
   conn.binaryType = "arraybuffer";
+  connContext.set(conn, {
+    role: role === "write" ? "write" : "read",
+    denied: false,
+    droppedUpdates: 0,
+    droppedAwareness: 0,
+  });
   // get doc, initialize if it does not exist yet
   const doc = getYDoc(docName, gc);
   doc.conns.set(conn, new Set());
-  console.log(
-    "doc conns are ",
-    docName,
-    doc.clientID,
-    doc.conns.get(conn),
-    doc.conns.size
-  );
+  console.log("doc conns are ", docName, doc.conns.size, role);
   // listen and reply to events
   conn.on(
     "message",

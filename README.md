@@ -141,6 +141,62 @@ CALLBACK_URL=http://localhost:3000/ CALLBACK_OBJECTS='{"prosemirror":"XmlFragmen
 ```
 This sends a debounced callback to `localhost:3000` 2 seconds after receiving an update (default `DEBOUNCE_WAIT`) with the data of an XmlFragment named `"prosemirror"` in the body.
 
+## Slatebox relay auth (room tokens)
+
+Every websocket is authenticated at upgrade. The room is the URL path
+(`wss://host/<room>?token=...`), URL-decoded.
+
+### Token v2 (`?token=`)
+
+```
+relayKey = HKDF-SHA256(ikm = utf8(org secretKey), salt = "slatebox-relay",
+                       info = "room-token-v1", length = 32)
+payload  = base64url(JSON {v: 2, pk: publicKey, room, role: "read"|"write",
+                           exp: unix seconds, n: random nonce})
+token    = payload + "." + base64url(HMAC-SHA256(relayKey, payload))
+```
+
+The HMAC is over the base64url payload string exactly as sent. The relay
+looks up `secretKey` by `pk` (the `API_KEYS` env for the slatebox org, else
+the Mongo `organizations` collection), checks the signature in constant
+time, `exp` (60 s skew allowed) and `room === URL room`. `exp` is checked
+only at upgrade; an open connection stays open. Reference implementation:
+`src/auth/roomToken.js` (`signRoomToken`, `verifyRoomToken`).
+
+Roles:
+
+* `write`: full sync, same as before.
+* `read`: receives sync step 1/2 replies, updates and awareness. Any sync
+  step 2 or update it sends that carries changes is dropped (never applied,
+  never broadcast) and the relay sends one y-protocols auth
+  `messagePermissionDenied` ("read-only") per connection. The socket is not
+  closed, so a viewer that reconnects with local state does not loop.
+  Awareness from readers is applied only up to
+  `RELAY_READER_AWARENESS_MAX_BYTES` (default 4096); larger messages are
+  dropped.
+
+Refused sockets are closed with `4401` (missing, malformed, bad signature,
+expired, unknown key, legacy disabled), `4403` (valid token for another
+room) or `1011` (auth backend unavailable). Clients should refresh the
+token on 4401/4403 and reconnect.
+
+### Legacy (`?bearer=&timestamp=`)
+
+The old org-wide HMAC (no room, role or expiry) is accepted, with role
+`write`, while `RELAY_ALLOW_LEGACY` is not `"false"` (default: accepted).
+Each legacy connection logs `relay auth: legacy bearer accepted legacy=N
+v2=M legacyRefused=K` (counts only). Set `RELAY_ALLOW_LEGACY=false` once
+the legacy count stops growing.
+
+### Tests
+
+```sh
+npm test
+```
+
+Starts a real relay on a random port with an in-memory org secret and
+drives it with y-websocket clients and raw sockets (`test/relay.test.mjs`).
+
 ## License
 
 [The MIT License](./LICENSE) © Kevin Jahns
