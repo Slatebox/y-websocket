@@ -156,12 +156,21 @@ payload  = base64url(JSON {v: 2, pk: publicKey, room, role: "read"|"write",
 token    = payload + "." + base64url(HMAC-SHA256(relayKey, payload))
 ```
 
-The HMAC is over the base64url payload string exactly as sent. The relay
-looks up `secretKey` by `pk` (the `API_KEYS` env for the slatebox org, else
-the Mongo `organizations` collection), checks the signature in constant
-time, `exp` (60 s skew allowed) and `room === URL room`. `exp` is checked
-only at upgrade; an open connection stays open. Reference implementation:
-`src/auth/roomToken.js` (`signRoomToken`, `verifyRoomToken`).
+The HMAC is over the base64url payload string exactly as sent. Only an
+allowed issuer may sign a token: a `pk` of an `API_KEYS` entry named
+`slatebox` (two such entries while a key pair is rotated), or one listed in
+`RELAY_TOKEN_ISSUERS` (comma-separated public keys). Any other `pk`, such as
+another organization's API key, is refused with 4401 (`token_issuer`) before
+any lookup; v2 never falls back to the Mongo `organizations` collection for
+an unlisted key. The relay then checks the signature in constant time, `exp`
+(60 s skew allowed) and `room === URL room`.
+
+A v2 connection lives only as long as its token: at `exp + 60 s` the relay
+closes it with `4401` (`token_expired`). The engine renews the token two
+minutes ahead and reconnects with it, which runs the app's access check
+again, so a person whose access ends loses the room within one token
+lifetime. Reference implementation: `src/auth/roomToken.js`
+(`signRoomToken`, `verifyRoomToken`).
 
 Roles:
 
@@ -171,22 +180,28 @@ Roles:
   never broadcast) and the relay sends one y-protocols auth
   `messagePermissionDenied` ("read-only") per connection. The socket is not
   closed, so a viewer that reconnects with local state does not loop.
-  Awareness from readers is applied only up to
-  `RELAY_READER_AWARENESS_MAX_BYTES` (default 4096); larger messages are
-  dropped.
+  Awareness from readers is applied only for the reader's own client ID
+  (the first one it sends; an update naming any other ID is dropped, so a
+  reader cannot rename, move or remove another person's cursor), only up to
+  `RELAY_READER_AWARENESS_MAX_BYTES` (default 4096) and only up to
+  `RELAY_READER_AWARENESS_PER_SECOND` (default 40) messages a second.
 
 Refused sockets are closed with `4401` (missing, malformed, bad signature,
-expired, unknown key, legacy disabled), `4403` (valid token for another
-room) or `1011` (auth backend unavailable). Clients should refresh the
-token on 4401/4403 and reconnect.
+expired, unknown key, issuer not allowed, legacy disabled), `4403` (valid
+token for another room) or `1011` (auth backend unavailable). Clients should
+refresh the token on 4401/4403 and reconnect. Messages a client sends while
+its auth runs are held and replayed; more than `RELAY_PENDING_MAX_MESSAGES`
+(64) or `RELAY_PENDING_MAX_BYTES` (1 MiB) closes the socket with `1008`.
 
 ### Legacy (`?bearer=&timestamp=`)
 
-The old org-wide HMAC (no room, role or expiry) is accepted, with role
-`write`, while `RELAY_ALLOW_LEGACY` is not `"false"` (default: accepted).
-Each legacy connection logs `relay auth: legacy bearer accepted legacy=N
-v2=M legacyRefused=K` (counts only). Set `RELAY_ALLOW_LEGACY=false` once
-the legacy count stops growing.
+The old org-wide HMAC (no room, role or expiry, valid on every room) is
+refused unless `RELAY_ALLOW_LEGACY=true` (default: refused). The override
+exists only for the rollout window, while open tabs still run an engine that
+sends no token. Each legacy connection logs `relay auth: legacy bearer
+accepted legacy=N v2=M legacyRefused=K` (counts only); refusals log
+`legacy bearer refused ... legacyRefused=K`. Remove the override as soon as
+every app that talks to this relay runs the token engine.
 
 ### Tests
 

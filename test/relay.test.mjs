@@ -20,7 +20,7 @@ delete process.env.MONGO_URL;
 delete process.env.RELAY_ALLOW_LEGACY;
 
 const { createRelay } = require("../bin/relay.js");
-const { docs, connContext, READER_AWARENESS_MAX_BYTES } = require("../bin/utils.js");
+const { docs, connContext, READER_AWARENESS_MAX_BYTES, READER_AWARENESS_PER_SECOND } = require("../bin/utils.js");
 const { signRoomToken } = require("../src/auth/roomToken.js");
 const createHmacAuthToken = require("../src/auth/createHmacAuthToken.js");
 
@@ -218,11 +218,11 @@ test("tampered token is refused with 4401", async () => {
   res = await rawOutcome(room, { token: other });
   assert.equal(res.code, 4401);
 
-  // 4) unknown public key
+  // 4) unknown public key: not an allowed issuer, refused before any lookup
   const unknown = signRoomToken({ publicKey: "nobody", secretKey: SECRET_KEY, room, role: "write" });
   res = await rawOutcome(room, { token: unknown });
   assert.equal(res.code, 4401);
-  assert.equal(res.reason, "unknown_key");
+  assert.equal(res.reason, "token_issuer");
 
   // 5) garbage and no credentials at all
   res = await rawOutcome(room, { token: "not-a-token" });
@@ -232,8 +232,9 @@ test("tampered token is refused with 4401", async () => {
   assert.equal(res.reason, "missing_credentials");
 });
 
-test("legacy bearer is accepted (write) while RELAY_ALLOW_LEGACY is not 'false'", async () => {
-  delete process.env.RELAY_ALLOW_LEGACY;
+test("legacy bearer is accepted (write) only with the RELAY_ALLOW_LEGACY=true override", async () => {
+  process.env.RELAY_ALLOW_LEGACY = "true";
+  try {
   const room = newRoom();
   const { authToken, timestamp } = createHmacAuthToken(PUBLIC_KEY, SECRET_KEY);
   const logs = [];
@@ -257,6 +258,20 @@ test("legacy bearer is accepted (write) while RELAY_ALLOW_LEGACY is not 'false'"
   const res = await rawOutcome(room, { bearer: bad, timestamp });
   assert.equal(res.code, 4401);
   assert.equal(res.reason, "bearer_signature");
+  } finally {
+    delete process.env.RELAY_ALLOW_LEGACY;
+  }
+});
+
+test("legacy bearer is refused by default (RELAY_ALLOW_LEGACY unset)", async () => {
+  delete process.env.RELAY_ALLOW_LEGACY;
+  const room = newRoom();
+  const { authToken, timestamp } = createHmacAuthToken(PUBLIC_KEY, SECRET_KEY);
+  const res = await rawOutcome(room, { bearer: authToken, timestamp });
+  assert.equal(res.outcome, "closed");
+  assert.equal(res.code, 4401);
+  assert.equal(res.reason, "legacy_disabled");
+  assert.equal(docs.has(room), false, "no doc created for refused socket");
 });
 
 test("legacy bearer is refused when RELAY_ALLOW_LEGACY=false", async () => {
@@ -312,4 +327,145 @@ test("oversized awareness from a reader is dropped; small presence is applied", 
   assert.equal(writer.provider.awareness.getStates().has(bigId), false, "peer never sees oversized awareness");
   const readerConn = serverConns(room).find((c) => connContext.get(c).role === "read");
   assert.equal(connContext.get(readerConn).droppedAwareness, 1);
+});
+
+test("a token signed by another organization's key is refused for every room", async () => {
+  const OTHER_PK = "pk_other_org";
+  const OTHER_SK = "sk_other_org_" + Math.random().toString(36).slice(2);
+  const saved = process.env.API_KEYS;
+  // The other org's secret is known to the relay (as the Mongo organizations fallback
+  // would know it): its signature verifies, but it is not an allowed issuer.
+  process.env.API_KEYS = JSON.stringify([
+    ...JSON.parse(saved),
+    { name: "acme", publicKey: OTHER_PK, secretKey: OTHER_SK },
+  ]);
+  try {
+    const room = newRoom();
+    const forged = signRoomToken({ publicKey: OTHER_PK, secretKey: OTHER_SK, room, role: "write" });
+    let res = await rawOutcome(room, { token: forged });
+    assert.equal(res.outcome, "closed");
+    assert.equal(res.code, 4401);
+    assert.equal(res.reason, "token_issuer");
+    assert.equal(docs.has(room), false, "no doc created for a foreign issuer");
+
+    // Listed explicitly in RELAY_TOKEN_ISSUERS, the same key is accepted.
+    process.env.RELAY_TOKEN_ISSUERS = ` ${OTHER_PK} , pk_unused`;
+    res = await rawOutcome(room, { token: forged });
+    assert.equal(res.outcome, "open");
+  } finally {
+    process.env.API_KEYS = saved;
+    delete process.env.RELAY_TOKEN_ISSUERS;
+  }
+});
+
+test("a v2 socket is closed with 4401 when its token runs out (exp + skew)", async () => {
+  const room = newRoom();
+  // 59 s past exp: inside the 60 s skew, so accepted, and the session ends ~1 s later.
+  const exp = Math.floor(Date.now() / 1000) - 59;
+  const res = await rawOutcome(room, { token: token(room, "write", { exp }) });
+  assert.equal(res.outcome, "open");
+  const closed = await new Promise((resolve) => {
+    const t = setTimeout(() => resolve(null), 4000);
+    res.ws.on("close", (code, reason) => {
+      clearTimeout(t);
+      resolve({ code, reason: String(reason) });
+    });
+  });
+  assert.ok(closed, "the relay closed the socket when the token ran out");
+  assert.equal(closed.code, 4401);
+  assert.equal(closed.reason, "token_expired");
+  assert.ok(await waitFor(() => serverConns(room).length === 0), "the connection left the room");
+});
+
+test("a reader cannot set or remove another client's presence", async () => {
+  const room = newRoom();
+  const writer = await connectProvider(room, { token: token(room, "write") });
+  writer.provider.awareness.setLocalStateField("user", { name: "writer" });
+  const writerId = writer.doc.clientID;
+  const observer = await connectProvider(room, { token: token(room, "write") });
+  assert.ok(await waitFor(() => observer.provider.awareness.getStates().get(writerId)?.user?.name === "writer"));
+
+  const res = await rawOutcome(room, { token: token(room, "read") });
+  assert.equal(res.outcome, "open");
+  const ws = res.ws;
+  const sendAwareness = (clientID, state, clock = 100) => {
+    const update = (() => {
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, 1);
+      encoding.writeVarUint(enc, clientID);
+      encoding.writeVarUint(enc, clock);
+      encoding.writeVarString(enc, JSON.stringify(state));
+      return encoding.toUint8Array(enc);
+    })();
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, 1); // messageAwareness
+    encoding.writeVarUint8Array(enc, update);
+    ws.send(encoding.toUint8Array(enc));
+  };
+
+  // The reader's own presence (its first client ID) goes through.
+  const ownId = 910001;
+  sendAwareness(ownId, { user: { name: "viewer" } });
+  assert.ok(await waitFor(() => observer.provider.awareness.getStates().has(ownId)), "own presence reaches peers");
+
+  // Renaming the writer, then removing it (state null), are both dropped.
+  sendAwareness(writerId, { user: { name: "spoofed" } }, 1000);
+  sendAwareness(writerId, null, 1001);
+  await sleep(200);
+  assert.equal(observer.provider.awareness.getStates().get(writerId)?.user?.name, "writer", "writer's name unchanged");
+  assert.equal(docs.get(room).awareness.getStates().get(writerId)?.user?.name, "writer", "relay kept the writer's state");
+  const readerConn = serverConns(room).find((c) => connContext.get(c).role === "read");
+  assert.equal(connContext.get(readerConn).droppedAwareness, 2);
+});
+
+test("a reader's awareness is rate limited", async () => {
+  const room = newRoom();
+  const res = await rawOutcome(room, { token: token(room, "read") });
+  assert.equal(res.outcome, "open");
+  const ownId = 920001;
+  for (let i = 0; i < READER_AWARENESS_PER_SECOND + 20; i++) {
+    const enc = encoding.createEncoder();
+    encoding.writeVarUint(enc, 1);
+    encoding.writeVarUint(enc, ownId);
+    encoding.writeVarUint(enc, i + 1);
+    encoding.writeVarString(enc, JSON.stringify({ cursor: { x: i, y: i } }));
+    const u = encoding.toUint8Array(enc);
+    const m = encoding.createEncoder();
+    encoding.writeVarUint(m, 1);
+    encoding.writeVarUint8Array(m, u);
+    res.ws.send(encoding.toUint8Array(m));
+  }
+  const readerConn = () => serverConns(room).find((c) => connContext.get(c).role === "read");
+  assert.ok(await waitFor(() => readerConn() && connContext.get(readerConn()).droppedAwareness >= 20));
+  assert.equal(connContext.get(readerConn()).droppedAwareness, 20);
+});
+
+test("a socket that floods messages while its auth runs is closed (1008)", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const slow = createRelay({
+    lookup: async () => {
+      await gate;
+      return { secretKey: SECRET_KEY, rotate: null };
+    },
+  });
+  const addr = await slow.listen(0, "127.0.0.1");
+  try {
+    const room = newRoom();
+    const ws = new WS(`ws://127.0.0.1:${addr.port}/${room}?token=${encodeURIComponent(token(room, "write"))}`);
+    ws.on("error", () => {});
+    await new Promise((r) => ws.on("open", r));
+    const closed = new Promise((resolve) => ws.on("close", (code, reason) => resolve({ code, reason: String(reason) })));
+    for (let i = 0; i < 200; i++) ws.send(new Uint8Array([0, 0, 1, 0]));
+    const res = await Promise.race([closed, sleep(3000).then(() => null)]);
+    release();
+    assert.ok(res, "socket closed");
+    assert.equal(res.code, 1008);
+    assert.equal(res.reason, "auth_pending_overflow");
+    await sleep(50);
+    assert.equal(docs.has(room), false, "the flooding socket never joined the room");
+  } finally {
+    release();
+    await slow.close();
+  }
 });

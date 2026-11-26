@@ -13,6 +13,6 @@ const relay = createRelay();
 relay.listen(port, host).then(() => {
   console.log(`running at '${host}' on port ${port}`);
   console.log(
-    `relay auth: legacy bearer ${process.env.RELAY_ALLOW_LEGACY === "false" ? "disabled" : "enabled"} (RELAY_ALLOW_LEGACY)`
+    `relay auth: legacy bearer ${process.env.RELAY_ALLOW_LEGACY === "true" ? "enabled (rollout override)" : "disabled"} (RELAY_ALLOW_LEGACY)`
   );
 });

@@ -61,6 +61,12 @@ spec:
               value: "3000"
             - name: NODE_OPTIONS
               value: --max-old-space-size=2048
+            # Rollout override: accept the old room-less bearer/timestamp credential
+            # while open tabs still run an engine that sends no room token. Delete this
+            # entry (the relay then refuses legacy) as soon as test and prod both run
+            # the token build. See README "Slatebox relay auth".
+            - name: RELAY_ALLOW_LEGACY
+              value: "true"
           image: timheckel/slatebox-prod-collab:IMAGE_LABEL
           imagePullPolicy: Always
           name: slatebox-prod-collab

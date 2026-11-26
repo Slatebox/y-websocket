@@ -2,6 +2,11 @@ const WebSocket = require("ws");
 const http = require("http");
 const { setupWSConnection } = require("./utils.js");
 const isAuthenticated = require("../src/auth/isAuthenticated.js");
+const { CLOCK_SKEW_SECONDS } = require("../src/auth/roomToken.js");
+
+/** Messages (and bytes) held per socket while its auth runs; more closes it (1008). */
+const PENDING_MAX_MESSAGES = parseInt(process.env.RELAY_PENDING_MAX_MESSAGES) || 64;
+const PENDING_MAX_BYTES = parseInt(process.env.RELAY_PENDING_MAX_BYTES) || 1024 * 1024;
 
 /**
  * Build the relay (HTTP + websocket upgrade). Does not listen.
@@ -10,7 +15,14 @@ const isAuthenticated = require("../src/auth/isAuthenticated.js");
  * src/auth/isAuthenticated.js). Messages that arrive while auth is still
  * running are buffered and replayed so the client's sync step 1 is not lost.
  * Refused sockets are closed with 4401 (bad/expired/missing credentials),
- * 4403 (token for another room) or 1011 (auth backend unavailable).
+ * 4403 (token for another room) or 1011 (auth backend unavailable). A socket
+ * that sends more than RELAY_PENDING_MAX_MESSAGES / RELAY_PENDING_MAX_BYTES
+ * before its auth finishes is closed with 1008.
+ *
+ * A v2 socket lives only as long as its token: at exp + the clock skew the relay
+ * closes it with 4401 (token_expired). The engine renews ahead of time and
+ * reconnects with the new token, which runs the access check again, so a person
+ * whose access ended loses the room within one token lifetime (15 minutes).
  *
  * @param {{ lookup?: (publicKey: string) => Promise<{secretKey: string, rotate: null|(() => Promise<void>)}> }} [opts]
  */
@@ -32,16 +44,45 @@ const createRelay = (opts = {}) => {
   server.on("upgrade", (request, socket, head) => {
     wss.handleUpgrade(request, socket, head, async (ws) => {
       const pending = [];
-      const buffer = (m) => pending.push(m);
+      let pendingBytes = 0;
+      let overflowed = false;
+      const buffer = (m) => {
+        if (overflowed) return;
+        pendingBytes += m && m.length ? m.length : m && m.byteLength ? m.byteLength : 0;
+        if (pending.length >= PENDING_MAX_MESSAGES || pendingBytes > PENDING_MAX_BYTES) {
+          overflowed = true;
+          pending.length = 0;
+          console.warn("relay auth: too much sent before auth finished; closing close=1008");
+          try {
+            ws.close(1008, "auth_pending_overflow");
+          } catch (e) {
+            ws.terminate();
+          }
+          return;
+        }
+        pending.push(m);
+      };
       ws.on("message", buffer);
       try {
         const auth = await isAuthenticated(request, { lookup: opts.lookup });
         ws.removeListener("message", buffer);
-        if (ws.readyState !== WebSocket.OPEN) return;
+        if (overflowed || ws.readyState !== WebSocket.OPEN) return;
+        if (Number.isFinite(auth.exp)) {
+          const endsIn = (auth.exp + CLOCK_SKEW_SECONDS) * 1000 - Date.now();
+          const timer = setTimeout(() => {
+            try {
+              ws.close(4401, "token_expired");
+            } catch (e) {
+              ws.terminate();
+            }
+          }, Math.max(0, Math.min(endsIn, 2 ** 31 - 1)));
+          ws.on("close", () => clearTimeout(timer));
+        }
         wss.emit("connection", ws, request, { docName: auth.room, role: auth.role });
         for (const m of pending) ws.emit("message", m);
       } catch (err) {
         ws.removeListener("message", buffer);
+        if (overflowed) return;
         const code = (err && err.closeCode) || 4401;
         const reason = (err && err.reason) || "unauthorized";
         console.warn(`relay auth: refused (${reason}) close=${code}`);

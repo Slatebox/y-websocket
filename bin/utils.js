@@ -82,9 +82,60 @@ const READER_AWARENESS_MAX_BYTES =
   parseInt(process.env.RELAY_READER_AWARENESS_MAX_BYTES) || 4096;
 exports.READER_AWARENESS_MAX_BYTES = READER_AWARENESS_MAX_BYTES;
 
+/** Awareness messages per second accepted from one read-only socket (the engine sends
+ * cursors at about 25 a second); more are dropped. */
+const READER_AWARENESS_PER_SECOND =
+  parseInt(process.env.RELAY_READER_AWARENESS_PER_SECOND) || 40;
+exports.READER_AWARENESS_PER_SECOND = READER_AWARENESS_PER_SECOND;
+
+/**
+ * The client IDs an awareness update speaks for, or null when it cannot be read.
+ * Format (y-protocols): varUint count, then per entry varUint clientID, varUint
+ * clock, varString state.
+ * @param {Uint8Array} update
+ * @return {number[]|null}
+ */
+const awarenessClientIds = (update) => {
+  try {
+    const decoder = decoding.createDecoder(update);
+    const count = decoding.readVarUint(decoder);
+    const ids = [];
+    for (let i = 0; i < count; i++) {
+      ids.push(decoding.readVarUint(decoder));
+      decoding.readVarUint(decoder);
+      decoding.readVarString(decoder);
+    }
+    return ids;
+  } catch (e) {
+    return null;
+  }
+};
+
+/**
+ * May this read-only socket send this awareness update? Only for its own client ID
+ * (the first one it speaks for), and at most READER_AWARENESS_PER_SECOND a second.
+ * @param {any} ctx connContext entry
+ * @param {Uint8Array} update
+ */
+const readerAwarenessAllowed = (ctx, update) => {
+  if (update.length > READER_AWARENESS_MAX_BYTES) return false;
+  const now = Date.now();
+  if (now - ctx.awarenessWindowStart >= 1000) {
+    ctx.awarenessWindowStart = now;
+    ctx.awarenessInWindow = 0;
+  }
+  if (ctx.awarenessInWindow >= READER_AWARENESS_PER_SECOND) return false;
+  const ids = awarenessClientIds(update);
+  if (!ids || ids.length !== 1) return false;
+  if (ctx.awarenessClientId === null) ctx.awarenessClientId = ids[0];
+  if (ids[0] !== ctx.awarenessClientId) return false;
+  ctx.awarenessInWindow += 1;
+  return true;
+};
+
 /**
  * Per-connection auth context set by setupWSConnection.
- * @type {WeakMap<any, {role: "read"|"write", denied: boolean, droppedUpdates: number, droppedAwareness: number}>}
+ * @type {WeakMap<any, {role: "read"|"write", denied: boolean, droppedUpdates: number, droppedAwareness: number, awarenessClientId: number|null, awarenessWindowStart: number, awarenessInWindow: number}>}
  */
 const connContext = new WeakMap();
 exports.connContext = connContext;
@@ -257,8 +308,10 @@ const messageListener = (conn, doc, message) => {
         break;
       case messageAwareness: {
         const update = decoding.readVarUint8Array(decoder);
-        if (readOnly && update.length > READER_AWARENESS_MAX_BYTES) {
-          // Presence only for readers: oversized awareness is dropped.
+        if (readOnly && (!ctx || !readerAwarenessAllowed(ctx, update))) {
+          // Readers send presence only for themselves (one client ID, the first they
+          // used), small and not too often; anything else is dropped, so a reader can
+          // never rename, move or remove another person's cursor.
           if (ctx) ctx.droppedAwareness += 1;
           break;
         }
@@ -356,6 +409,9 @@ exports.setupWSConnection = (
     denied: false,
     droppedUpdates: 0,
     droppedAwareness: 0,
+    awarenessClientId: null,
+    awarenessWindowStart: 0,
+    awarenessInWindow: 0,
   });
   // get doc, initialize if it does not exist yet
   const doc = getYDoc(docName, gc);

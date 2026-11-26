@@ -1,4 +1,3 @@
-const url = require("url");
 const { timingSafeEqual } = require("crypto");
 const createHmacAuthToken = require("./createHmacAuthToken");
 const { getMongoClient } = require("./getMongoClient");
@@ -11,37 +10,65 @@ const { RoomTokenError, parseRoomToken, verifyRoomToken } = require("./roomToken
  *
  * v2 (room token, `?token=`): bound to one room, a role (read|write) and an
  *   expiry. See ./roomToken.js for the format.
+ *   Accepted only from an allowed issuer: the API_KEYS entries named "slatebox", plus
+ *   any public key listed in RELAY_TOKEN_ISSUERS (comma-separated). A token signed by
+ *   any other organization's key is refused (token_issuer) before any lookup: nothing
+ *   ties an organization to a room, so only Slatebox itself may issue room tokens.
  * legacy (`?bearer=&timestamp=`): org-wide HMAC with no room, role or expiry.
- *   Accepted only while RELAY_ALLOW_LEGACY !== "false"; always role "write".
+ *   Off unless RELAY_ALLOW_LEGACY === "true" (an explicit rollout override); always
+ *   role "write".
  *
- * Resolves to { mode, role, room } or throws a RoomTokenError whose
+ * Resolves to { mode, role, room, exp } (exp: unix seconds, null for legacy) or throws a RoomTokenError whose
  * closeCode (4401 unauthenticated / 4403 forbidden) the server closes with.
  */
 
 const counts = { v2: 0, legacy: 0, legacyRefused: 0, refused: 0 };
 
-const legacyAllowed = () => process.env.RELAY_ALLOW_LEGACY !== "false";
+const legacyAllowed = () => process.env.RELAY_ALLOW_LEGACY === "true";
 
-/** @param {string} publicKey */
-const internalOrg = (publicKey) => {
+const apiKeys = () => {
   let keys = [];
   try {
     keys = JSON.parse(process.env.API_KEYS || "[]");
   } catch (e) {
     keys = [];
   }
-  return Array.isArray(keys)
-    ? keys.find((i) => i && i.publicKey === publicKey && i.name === "slatebox")
-    : undefined;
+  return Array.isArray(keys) ? keys.filter((i) => i && typeof i.publicKey === "string") : [];
+};
+
+/** @param {string} publicKey */
+const internalOrg = (publicKey) =>
+  apiKeys().find((i) => i.publicKey === publicKey && i.name === "slatebox");
+
+/** Public keys listed in RELAY_TOKEN_ISSUERS (comma-separated). */
+const listedIssuers = () =>
+  String(process.env.RELAY_TOKEN_ISSUERS || "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+
+/**
+ * May this public key issue v2 room tokens? The slatebox entries in API_KEYS (more than
+ * one while a key pair is being rotated) and RELAY_TOKEN_ISSUERS.
+ * @param {string} publicKey
+ */
+const isTokenIssuer = (publicKey) => {
+  if (typeof publicKey !== "string" || !publicKey) return false;
+  return Boolean(internalOrg(publicKey)) || listedIssuers().includes(publicKey);
 };
 
 /**
- * Find the org secret for a public key: the API_KEYS env (slatebox org)
- * first, else the Mongo organizations collection (secret stored encrypted).
+ * Find the org secret for a public key: the API_KEYS env (slatebox org, or an
+ * issuer listed in RELAY_TOKEN_ISSUERS) first, else the Mongo organizations collection (secret stored encrypted).
  * @param {string} publicKey
  */
 const lookupOrg = async (publicKey) => {
-  const internal = internalOrg(publicKey);
+  // An issuer listed in RELAY_TOKEN_ISSUERS may carry its secret in API_KEYS too.
+  const internal =
+    internalOrg(publicKey) ||
+    (listedIssuers().includes(publicKey)
+      ? apiKeys().find((i) => i.publicKey === publicKey)
+      : undefined);
   if (internal) {
     return { secretKey: internal.secretKey, rotate: null };
   }
@@ -67,9 +94,6 @@ const lookupOrg = async (publicKey) => {
   return { secretKey, rotate };
 };
 
-/** @param {any} v */
-const firstString = (v) => (Array.isArray(v) ? v[0] : v);
-
 /**
  * The room a connection targets: the URL path (y-websocket clients connect to
  * `${serverUrl}/${room}?params`), URL-decoded.
@@ -81,6 +105,20 @@ const roomFromUrl = (reqUrl) => {
     return decodeURIComponent(path);
   } catch (e) {
     return path;
+  }
+};
+
+/**
+ * The query parameters of an upgrade request (WHATWG URL; the first value of a
+ * repeated key).
+ * @param {string} reqUrl
+ * @return {URLSearchParams}
+ */
+const queryFromUrl = (reqUrl) => {
+  try {
+    return new URL(String(reqUrl || "/"), "http://relay.invalid").searchParams;
+  } catch (e) {
+    return new URLSearchParams();
   }
 };
 
@@ -97,34 +135,37 @@ const safeEqual = (a, b) => {
 /**
  * @param {any} request http upgrade request
  * @param {{ lookup?: (publicKey: string) => Promise<{secretKey: string, rotate: null|(() => Promise<void>)}> }} [opts]
- * @return {Promise<{mode: "v2"|"legacy", role: "read"|"write", room: string}>}
+ * @return {Promise<{mode: "v2"|"legacy", role: "read"|"write", room: string, exp: number|null}>}
  */
 const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
-  const params = url.parse(request.url, true).query;
+  const params = queryFromUrl(request.url);
   const room = roomFromUrl(request.url);
-  let token = firstString(params.token);
+  let token = params.get("token");
 
   try {
     if (typeof token === "string" && token.length > 0) {
       // Old clients appended "/room" after the query; base64url has no "/".
       token = token.split("/")[0];
       const { payload } = parseRoomToken(token);
+      // Only Slatebox issues room tokens: another organization's key is refused before
+      // any lookup (and never reaches the Mongo organizations fallback).
+      if (!isTokenIssuer(payload.pk)) throw new RoomTokenError("token_issuer");
       const { secretKey, rotate } = await lookup(payload.pk);
       const claims = verifyRoomToken(token, { secretKey, room });
       if (rotate) await rotate();
       counts.v2 += 1;
-      return { mode: "v2", role: claims.role, room };
+      return { mode: "v2", role: claims.role, room, exp: claims.exp };
     }
 
-    const bearer = firstString(params.bearer);
-    const rawTimestamp = firstString(params.timestamp);
+    const bearer = params.get("bearer");
+    const rawTimestamp = params.get("timestamp");
     if (typeof bearer !== "string" || !bearer) {
       throw new RoomTokenError("missing_credentials");
     }
     if (!legacyAllowed()) {
       counts.legacyRefused += 1;
       console.warn(
-        `relay auth: legacy bearer refused (RELAY_ALLOW_LEGACY=false) legacyRefused=${counts.legacyRefused}`
+        `relay auth: legacy bearer refused (RELAY_ALLOW_LEGACY is not "true") legacyRefused=${counts.legacyRefused}`
       );
       throw new RoomTokenError("legacy_disabled");
     }
@@ -143,7 +184,7 @@ const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
     console.log(
       `relay auth: legacy bearer accepted legacy=${counts.legacy} v2=${counts.v2} legacyRefused=${counts.legacyRefused}`
     );
-    return { mode: "legacy", role: "write", room };
+    return { mode: "legacy", role: "write", room, exp: null };
   } catch (err) {
     counts.refused += 1;
     if (err instanceof RoomTokenError) throw err;
@@ -157,4 +198,6 @@ module.exports = isAuthenticated;
 module.exports.isAuthenticated = isAuthenticated;
 module.exports.lookupOrg = lookupOrg;
 module.exports.roomFromUrl = roomFromUrl;
+module.exports.isTokenIssuer = isTokenIssuer;
+module.exports.legacyAllowed = legacyAllowed;
 module.exports.counts = counts;
