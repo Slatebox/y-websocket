@@ -3,6 +3,7 @@ const http = require("http");
 const { setupWSConnection } = require("./utils.js");
 const isAuthenticated = require("../src/auth/isAuthenticated.js");
 const { CLOCK_SKEW_SECONDS } = require("../src/auth/roomToken.js");
+const { createRefusalLog } = require("./refusalLog.js");
 
 /** Messages (and bytes) held per socket while its auth runs; more closes it (1008). */
 const PENDING_MAX_MESSAGES = parseInt(process.env.RELAY_PENDING_MAX_MESSAGES) || 64;
@@ -24,9 +25,16 @@ const PENDING_MAX_BYTES = parseInt(process.env.RELAY_PENDING_MAX_BYTES) || 1024 
  * reconnects with the new token, which runs the access check again, so a person
  * whose access ended loses the room within one token lifetime (15 minutes).
  *
- * @param {{ lookup?: (publicKey: string) => Promise<{secretKey: string, rotate: null|(() => Promise<void>)}> }} [opts]
+ * Refusals are logged once per connection, as a reason code only, and repeats
+ * are rate limited (see ./refusalLog.js).
+ *
+ * @param {{
+ *   lookup?: (publicKey: string) => Promise<{secretKey: string, rotate: null|(() => Promise<void>)}>,
+ *   refusalLog?: ReturnType<typeof createRefusalLog>,
+ * }} [opts]
  */
 const createRelay = (opts = {}) => {
+  const refusalLog = opts.refusalLog || createRefusalLog();
   const wss = new WebSocket.Server({ noServer: true });
   const server = http.createServer((request, response) => {
     response.writeHead(200, { "Content-Type": "text/plain" });
@@ -52,7 +60,7 @@ const createRelay = (opts = {}) => {
         if (pending.length >= PENDING_MAX_MESSAGES || pendingBytes > PENDING_MAX_BYTES) {
           overflowed = true;
           pending.length = 0;
-          console.warn("relay auth: too much sent before auth finished; closing close=1008");
+          refusalLog.refused({ reason: "auth_pending_overflow", code: 1008, mode: "none" });
           try {
             ws.close(1008, "auth_pending_overflow");
           } catch (e) {
@@ -85,7 +93,7 @@ const createRelay = (opts = {}) => {
         if (overflowed) return;
         const code = (err && err.closeCode) || 4401;
         const reason = (err && err.reason) || "unauthorized";
-        console.warn(`relay auth: refused (${reason}) close=${code}`);
+        refusalLog.refused({ reason, code, mode: err && err.mode });
         try {
           ws.close(code, reason);
         } catch (e) {
@@ -98,12 +106,14 @@ const createRelay = (opts = {}) => {
   return {
     server,
     wss,
+    refusalLog,
     /** @param {number} port @param {string} host */
     listen: (port, host) =>
       new Promise((resolve) => server.listen(port, host, () => resolve(server.address()))),
     close: () =>
       new Promise((resolve) => {
         wss.close();
+        refusalLog.close();
         server.close(() => resolve());
         sockets.forEach((s) => s.destroy());
       }),

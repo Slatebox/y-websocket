@@ -141,6 +141,12 @@ const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
   const params = queryFromUrl(request.url);
   const room = roomFromUrl(request.url);
   let token = params.get("token");
+  const mode =
+    typeof token === "string" && token.length > 0
+      ? "v2"
+      : params.get("bearer")
+        ? "legacy"
+        : "none";
 
   try {
     if (typeof token === "string" && token.length > 0) {
@@ -164,9 +170,6 @@ const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
     }
     if (!legacyAllowed()) {
       counts.legacyRefused += 1;
-      console.warn(
-        `relay auth: legacy bearer refused (RELAY_ALLOW_LEGACY is not "true") legacyRefused=${counts.legacyRefused}`
-      );
       throw new RoomTokenError("legacy_disabled");
     }
     const decoded = Buffer.from(bearer, "base64").toString().split(":");
@@ -187,10 +190,16 @@ const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
     return { mode: "legacy", role: "write", room, exp: null };
   } catch (err) {
     counts.refused += 1;
-    if (err instanceof RoomTokenError) throw err;
+    if (err instanceof RoomTokenError) {
+      // The auth mode the client tried, for the refusal log (no credential material).
+      err.mode = mode;
+      throw err;
+    }
     // Infrastructure failure (Mongo etc.): do not leak details to the client.
     console.error("relay auth: lookup failed", err && err.message);
-    throw new RoomTokenError("auth_unavailable", 1011);
+    const unavailable = new RoomTokenError("auth_unavailable", 1011);
+    unavailable.mode = mode;
+    throw unavailable;
   }
 };
 

@@ -193,6 +193,12 @@ refresh the token on 4401/4403 and reconnect. Messages a client sends while
 its auth runs are held and replayed; more than `RELAY_PENDING_MAX_MESSAGES`
 (64) or `RELAY_PENDING_MAX_BYTES` (1 MiB) closes the socket with `1008`.
 
+Each refused connection logs once, as a reason code with no room, token or
+key: `relay auth: refused reason=token_room close=4403 mode=v2` (mode is
+`v2`, `legacy` or `none`). Repeats of the same line within
+`RELAY_REFUSAL_LOG_WINDOW_MS` (60 s) are counted, not logged, and one summary
+line reports them when the window ends: `... repeats=57 window=60s`.
+
 ### Legacy (`?bearer=&timestamp=`)
 
 The old org-wide HMAC (no room, role or expiry, valid on every room) is
@@ -200,7 +206,8 @@ refused unless `RELAY_ALLOW_LEGACY=true` (default: refused). The override
 exists only for the rollout window, while open tabs still run an engine that
 sends no token. Each legacy connection logs `relay auth: legacy bearer
 accepted legacy=N v2=M legacyRefused=K` (counts only); refusals log
-`legacy bearer refused ... legacyRefused=K`. Remove the override as soon as
+`relay auth: refused reason=legacy_disabled close=4401 mode=legacy`, rate
+limited as above. Remove the override as soon as
 every app that talks to this relay runs the token engine.
 
 ### Tests
