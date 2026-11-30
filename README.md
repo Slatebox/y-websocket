@@ -9,6 +9,25 @@ The Websocket Provider is a solid choice if you want a central source that handl
 * Supports cross-tab communication. When you open the same document in the same browser, changes on the document are exchanged via cross-tab communication ([Broadcast Channel](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API) and [localStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage) as fallback).
 * Supports exchange of awareness information (e.g. cursors).
 
+## Why this fork exists
+
+This is the Slatebox collaboration relay: the websocket server that syncs
+slates between the people and agents editing them. It is a fork of
+[yjs/y-websocket](https://github.com/yjs/y-websocket) at 1.5.3, with
+Slatebox patches on top:
+
+* every socket is authenticated at upgrade with a room-bound, role-scoped,
+  expiring token, and read-only viewers cannot change a slate (see
+  [Slatebox relay auth](#slatebox-relay-auth-room-tokens) below);
+* MongoDB URLs and encryption keys stay out of the logs, and refused
+  connections log once as a reason code, rate limited;
+* tests that start a real relay (`npm test`).
+
+The Slatebox self-host image builds its relay from this repository, pinned
+to a commit in [Slatebox/slatebox](https://github.com/Slatebox/slatebox)
+(`self-host/sources.json`). Browsers keep using the upstream `y-websocket`
+client from npm. Fixes that are not specific to Slatebox belong upstream.
+
 ## Quick Start
 
 ### Install dependencies
