@@ -141,6 +141,19 @@ const connContext = new WeakMap();
 exports.connContext = connContext;
 
 /**
+ * A connection's role from now on (./relay.js, access control messages). Its presence stays; its
+ * next change is answered as any reader's is.
+ * @param {any} conn
+ * @param {"read"|"write"} role
+ */
+exports.setConnRole = (conn, role) => {
+  const ctx = connContext.get(conn);
+  if (!ctx) return;
+  ctx.role = role === "write" ? "write" : "read";
+  ctx.denied = false;
+};
+
+/**
  * True when a Yjs update (v1 encoding) carries structs or deletions.
  * @param {Uint8Array} update
  */
@@ -270,6 +283,7 @@ exports.getYDoc = getYDoc;
  * @param {Uint8Array} message
  */
 const messageListener = (conn, doc, message) => {
+  if (connContext.get(conn)?.gone) return;
   try {
     const encoder = encoding.createEncoder();
     const decoder = decoding.createDecoder(message);
@@ -367,6 +381,26 @@ const closeConn = (doc, conn) => {
 };
 
 /**
+ * Takes a connection out of its room now: it gets nothing more, and nothing it sends is read.
+ * The caller closes the socket.
+ * @param {any} conn
+ */
+exports.leaveRoom = (conn) => {
+  const ctx = connContext.get(conn);
+  if (!ctx) return;
+  ctx.gone = true;
+  const doc = ctx.doc;
+  if (!doc || !doc.conns.has(conn)) return;
+  const controlledIds = doc.conns.get(conn);
+  doc.conns.delete(conn);
+  awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
+  if (doc.conns.size === 0 && persistence !== null) {
+    persistence.writeState(doc.name, doc).then(() => doc.destroy());
+    docs.delete(doc.name);
+  }
+};
+
+/**
  * @param {WSSharedDoc} doc
  * @param {any} conn
  * @param {Uint8Array} m
@@ -409,6 +443,7 @@ exports.setupWSConnection = (
     denied: false,
     droppedUpdates: 0,
     droppedAwareness: 0,
+    gone: false,
     awarenessClientId: null,
     awarenessWindowStart: 0,
     awarenessInWindow: 0,
@@ -416,6 +451,7 @@ exports.setupWSConnection = (
   // get doc, initialize if it does not exist yet
   const doc = getYDoc(docName, gc);
   doc.conns.set(conn, new Set());
+  connContext.get(conn).doc = doc;
   console.log("doc conns are ", docName, doc.conns.size, role);
   // listen and reply to events
   conn.on(

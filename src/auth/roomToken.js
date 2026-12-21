@@ -5,11 +5,15 @@ const { createHmac, hkdfSync, randomBytes, timingSafeEqual } = require("crypto")
  *
  *   relayKey = HKDF-SHA256(ikm = utf8(org secretKey), salt = "slatebox-relay",
  *                          info = "room-token-v1", length = 32)
- *   payload  = base64url(JSON {v:2, pk, room, role: "read"|"write", exp, n})
+ *   payload  = base64url(JSON {v:2, pk, room, role: "read"|"write", exp, n, s?, e?, i?})
  *   token    = payload + "." + base64url(HMAC-SHA256(relayKey, payload))
  *
  * `exp` is unix seconds. The HMAC covers the exact base64url payload string
- * (ASCII bytes), so verifiers never re-serialise JSON.
+ * (ASCII bytes), so verifiers never re-serialise JSON. `s` (unix seconds, optional) is the
+ * token's short limit, which counts while the app is there to renew it (./accessControl.js);
+ * `n` names the token in the app's access control messages. `e` (optional) is the environment the app runs in:
+ * each has rooms of its own (roomKey), so one relay can serve several. `i` (optional) is
+ * when it was issued.
  */
 
 const TOKEN_VERSION = 2;
@@ -18,6 +22,20 @@ const HKDF_INFO = "room-token-v1";
 const CLOCK_SKEW_SECONDS = 60;
 const DEFAULT_TTL_SECONDS = 15 * 60;
 const ROLES = new Set(["read", "write"]);
+
+const ENV_MARK = "\0";
+/** The main environments: their rooms go by the slate's id alone, as rooms with no environment named do. */
+const MAIN_ENVIRONMENTS = new Set(["", "prod", "selfhost"]);
+
+/** The environment a token or message names: "" for the main one, null when it is not a name. */
+const environmentOf = (e) => {
+  if (e === undefined || e === null) return "";
+  if (typeof e !== "string" || !/^[a-z0-9-]{1,32}$/i.test(e)) return null;
+  return MAIN_ENVIRONMENTS.has(e) ? "" : e;
+};
+
+/** The name the relay keeps a room under. @param {string} env environmentOf's answer @param {string} room */
+const roomKey = (env, room) => (env ? env + ENV_MARK + room : room);
 
 class RoomTokenError extends Error {
   /**
@@ -50,9 +68,9 @@ const sign = (relayKey, payloadB64) =>
 /**
  * Mint a token. The relay never mints in production (the app does); this is
  * the reference implementation used by the tests.
- * @param {{publicKey: string, secretKey: string, room: string, role: "read"|"write", ttlSeconds?: number, exp?: number, nonce?: string}} args
+ * @param {{publicKey: string, secretKey: string, room: string, role: "read"|"write", ttlSeconds?: number, exp?: number, soft?: number, nonce?: string, env?: string, issued?: number}} args
  */
-const signRoomToken = ({ publicKey, secretKey, room, role, ttlSeconds = DEFAULT_TTL_SECONDS, exp, nonce }) => {
+const signRoomToken = ({ publicKey, secretKey, room, role, ttlSeconds = DEFAULT_TTL_SECONDS, exp, soft, nonce, env, issued }) => {
   const payload = {
     v: TOKEN_VERSION,
     pk: publicKey,
@@ -60,6 +78,9 @@ const signRoomToken = ({ publicKey, secretKey, room, role, ttlSeconds = DEFAULT_
     role,
     exp: exp ?? Math.floor(Date.now() / 1000) + ttlSeconds,
     n: nonce ?? randomBytes(12).toString("base64url"),
+    ...(Number.isFinite(soft) && { s: soft }),
+    ...(env && { e: env }),
+    ...(Number.isFinite(issued) && { i: issued }),
   };
   const payloadB64 = b64url(JSON.stringify(payload));
   return `${payloadB64}.${b64url(sign(deriveRelayKey(secretKey), payloadB64))}`;
@@ -97,7 +118,7 @@ const parseRoomToken = (token) => {
  * Verify a token against the org secret and the room in the request URL.
  * @param {string} token
  * @param {{secretKey: string, room: string, now?: number}} opts now = unix ms
- * @return {{publicKey: string, room: string, role: "read"|"write", exp: number}}
+ * @return {{publicKey: string, room: string, role: "read"|"write", exp: number, nonce: string|null, soft: number|null, env: string, issued: number|null}}
  */
 const verifyRoomToken = (token, { secretKey, room, now = Date.now() }) => {
   const { payloadB64, sigB64, payload } = parseRoomToken(token);
@@ -117,7 +138,13 @@ const verifyRoomToken = (token, { secretKey, room, now = Date.now() }) => {
     throw new RoomTokenError("token_expired");
   }
   if (payload.room !== room) throw new RoomTokenError("token_room", 4403);
-  return { publicKey: payload.pk, room: payload.room, role: payload.role, exp: payload.exp };
+  const env = environmentOf(payload.e);
+  if (env === null || payload.room.includes(ENV_MARK)) throw new RoomTokenError("token_malformed");
+  return { publicKey: payload.pk, room: payload.room, role: payload.role, exp: payload.exp,
+    nonce: typeof payload.n === "string" ? payload.n : null,
+    soft: Number.isFinite(payload.s) ? payload.s : null,
+    env,
+    issued: Number.isFinite(payload.i) ? payload.i : null };
 };
 
 module.exports = {
@@ -127,6 +154,8 @@ module.exports = {
   CLOCK_SKEW_SECONDS,
   DEFAULT_TTL_SECONDS,
   RoomTokenError,
+  environmentOf,
+  roomKey,
   deriveRelayKey,
   signRoomToken,
   parseRoomToken,

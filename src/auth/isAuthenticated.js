@@ -18,7 +18,8 @@ const { RoomTokenError, parseRoomToken, verifyRoomToken } = require("./roomToken
  *   Off unless RELAY_ALLOW_LEGACY === "true" (an explicit rollout override); always
  *   role "write".
  *
- * Resolves to { mode, role, room, exp } (exp: unix seconds, null for legacy) or throws a RoomTokenError whose
+ * Resolves to { mode, role, room, exp, claims?, from? } (exp: unix seconds, null for legacy; claims: the
+ * room token's, from: those of the token it carries on, verifyRoomToken) or throws a RoomTokenError whose
  * closeCode (4401 unauthenticated / 4403 forbidden) the server closes with.
  */
 
@@ -158,9 +159,13 @@ const isAuthenticated = async (request, { lookup = lookupOrg } = {}) => {
       if (!isTokenIssuer(payload.pk)) throw new RoomTokenError("token_issuer");
       const { secretKey, rotate } = await lookup(payload.pk);
       const claims = verifyRoomToken(token, { secretKey, room });
+      // `carry`: the pass whose connection goes on with this one (bin/relay.js), checked the same way
+      const carry = params.get("carry");
+      const from = carry ? verifyRoomToken(carry.split("/")[0], { secretKey, room }) : null;
+      if (from && (from.publicKey !== claims.publicKey || from.env !== claims.env)) throw new RoomTokenError("token_issuer");
       if (rotate) await rotate();
       counts.v2 += 1;
-      return { mode: "v2", role: claims.role, room, exp: claims.exp };
+      return { mode: "v2", role: claims.role, room, exp: claims.exp, claims, ...(from && { from }) };
     }
 
     const bearer = params.get("bearer");

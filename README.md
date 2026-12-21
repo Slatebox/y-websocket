@@ -191,6 +191,58 @@ again, so a person whose access ends loses the room within one token
 lifetime. Reference implementation: `src/auth/roomToken.js`
 (`signRoomToken`, `verifyRoomToken`).
 
+A token may name the environment its app runs in, `e` (letters, digits and
+`-`). Each environment has rooms of its own: the same slate id in `test` and
+in the main environment is two rooms, so one relay can serve both. No `e`,
+`prod` and `selfhost` are the main environment, whose rooms keep the slate's
+id as their name. An access message (below) carries the same `e`, and is
+about that environment's tokens only.
+
+A token may carry a second, shorter end `s` (unix seconds, before `exp`). A
+new connection needs a token within `s` (10 s skew). An open one ends at `s`
+too, unless it is carried on with the next token (below). Once the app has been
+heard and falls silent for `RELAY_APP_AWAY_MS` (default 30 s), open
+connections go by `exp`, so an app that is slow or away throws nobody out. When
+it is heard again they have `RELAY_APP_BACK_GRACE_MS` (default 90 s) to be
+carried on. An app this relay has never heard since it started is not taken to
+be away: `s` counts, after the same grace. The app is heard by its access
+messages, and by a token it issued in the last minute (`i`, unix seconds, when
+the token was issued). A token without `s` goes by `exp` alone.
+
+A page can carry its own connection on, for when the app does not reach the
+relay: it opens `/<room>?token=<next>&carry=<the token its connection holds>`.
+Both tokens are checked, and must be for the same room, role and environment.
+That socket joins no room and is closed with 1000, `carried` or `not_carried`.
+
+### Access messages (`POST /<room>`)
+
+The app says what became of the tokens it issued, in one signed message:
+
+```
+controlKey = HKDF-SHA256(ikm = utf8(org secretKey), salt = "slatebox-relay",
+                         info = "access-control-v1", length = 32)
+payload    = base64url(JSON {v: 1, p: "access", pk, iat, exp, n, e?, ends?, renews?})
+body       = payload + "." + base64url(HMAC-SHA256(controlKey, payload))
+ends       = [{n, room, role: "none"|"read", until}]
+renews     = [{n, room, to, role, s, exp}]
+```
+
+* `ends`: the token with nonce `n` gives `role` from now on, held until
+  `until`. `none` closes its connection (`4403`, `access_ended`) and refuses
+  the token; `read` keeps the connection, view only.
+* `renews`: the connection of token `n` carries on with token `to`, with no
+  reconnect. It never raises a role. `to` may be `n` itself: the app carries
+  the connection on when the page has not.
+* A message with neither says the app is there.
+
+The key is the org's own, under its own purpose: a room token is never an
+access message, nor the other way round. Only an allowed issuer may sign one,
+it lives at most 30 s, and taking the same one twice changes nothing. Others
+are answered `{"ok": false}`. The state is in memory: the app repeats its
+messages, so a relay that restarted has them again within seconds. Any other
+request is answered as before. Reference implementation:
+`src/auth/accessControl.js`.
+
 Roles:
 
 * `write`: full sync, same as before.
