@@ -19,6 +19,8 @@
 const DEFAULT_WINDOW_MS = parseInt(process.env.RELAY_REFUSAL_LOG_WINDOW_MS) || 60000;
 /** Distinct keys tracked per window; reasons come from code, so this is a safety cap. */
 const MAX_KEYS = 64;
+/** Most lines the log may print per window; the per-key dedup keeps us well under, this is a ceiling. */
+const MAX_LINES = parseInt(process.env.RELAY_REFUSAL_LOG_MAX_LINES) || 120;
 
 /** Keep only a short machine-readable code: anything else becomes "other". */
 const cleanCode = (value) => {
@@ -34,8 +36,27 @@ const MODES = new Set(["v2", "legacy", "none"]);
  */
 const createRefusalLog = (opts = {}) => {
   const windowMs = opts.windowMs > 0 ? opts.windowMs : DEFAULT_WINDOW_MS;
-  const log = opts.log || ((line) => console.warn(line));
+  const rawLog = opts.log || ((line) => console.warn(line));
   const now = opts.now || Date.now;
+  const maxLines = opts.maxLines > 0 ? opts.maxLines : MAX_LINES;
+
+  // A hard per-window ceiling on lines printed, so the log stays bounded however varied the reasons.
+  // Past the ceiling, lines are held back and one summary reports how many when the window rolls.
+  let lineWindowStart = now();
+  let linesThisWindow = 0;
+  let suppressed = 0;
+  const log = (line) => {
+    const t = now();
+    if (t - lineWindowStart >= windowMs) {
+      if (suppressed > 0) rawLog(`relay auth: log capped, held back=${suppressed} window=${Math.round(windowMs / 1000)}s`);
+      lineWindowStart = t;
+      linesThisWindow = 0;
+      suppressed = 0;
+    }
+    if (linesThisWindow >= maxLines) { suppressed += 1; return; }
+    linesThisWindow += 1;
+    rawLog(line);
+  };
   /** @type {Map<string, {start: number, repeats: number}>} */
   const keys = new Map();
   let timer = null;

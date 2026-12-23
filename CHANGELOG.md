@@ -11,6 +11,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A room token may carry a short limit (`s`) and its environment (`e`), which
   has rooms of its own. Tokens without them work as before.
 
+### Security
+
+- Security fixes: update as soon as you can.
+
 ## [0.5.4] - 2024-05-12
 
 - Changing k3s cluster

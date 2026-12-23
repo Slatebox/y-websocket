@@ -211,3 +211,17 @@ test("missing credentials log mode=none; closing the relay flushes the held repe
   assert.ok(lines.includes("relay auth: refused reason=token_room close=4403 mode=v2 repeats=8 window=60s"));
   assert.ok(lines.includes("relay auth: refused reason=legacy_disabled close=4401 mode=legacy repeats=2 window=60s"));
 });
+
+test("at most maxLines are printed per window; the rest are held and summarized when it rolls", () => {
+  const clock = fakeClock();
+  const lines = [];
+  const rl = createRefusalLog({ windowMs: 1000, maxLines: 3, log: (l) => lines.push(l), now: clock.now, timers: false });
+
+  // ten distinct reasons -> ten would-be immediate lines, but the window ceiling is three.
+  for (let i = 0; i < 10; i++) rl.refused({ reason: "r" + i, code: 1009, mode: "none" });
+  assert.equal(lines.length, 3, "only maxLines lines are printed in the window");
+
+  clock.advance(1001);
+  rl.refused({ reason: "later", code: 1009, mode: "none" });
+  assert.ok(lines.some((l) => l.includes("log capped") && l.includes("held back=7")), "the roll reports how many were held back");
+});

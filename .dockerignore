@@ -1,0 +1,8 @@
+# Keep the npm-ci install authoritative: never copy a host node_modules over it (wrong Node ABI,
+# defeats "the image is what the lockfile records"). Also keep build/VCS cruft out of the image.
+node_modules
+.git
+.gitignore
+*.log
+.env
+.env.*
